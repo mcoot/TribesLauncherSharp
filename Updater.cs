@@ -24,7 +24,7 @@ namespace TribesLauncherSharp
             Total = total;
         }
 
-        public double ProgressPercentage
+        public double ProgressProportion
         {
             get
             {
@@ -349,7 +349,7 @@ namespace TribesLauncherSharp
                 double baseCompletion = ((double)completedPackages) / packageDownloadDetails.Count();
                 double nextBaseCompletion = ((double)completedPackages + 1) / packageDownloadDetails.Count();
 
-                double completion = baseCompletion + (e.ProgressPercentage / 100) * (nextBaseCompletion - baseCompletion);
+                double completion = baseCompletion + e.ProgressProportion * (nextBaseCompletion - baseCompletion);
                 packageDownloadProgressHandler?.Invoke(completion);
             };
 
