@@ -81,7 +81,7 @@ namespace TribesLauncherSharp
             string rawData;
             try
             {
-                rawData = RemoteObjectManager.Instance.DownloadObjectAsString(packageConfigName);
+                rawData = RemoteObjectManager.DownloadObjectAsString(packageConfigName);
             }
             catch (Exception ex)
             {

@@ -144,7 +144,7 @@ namespace TribesLauncherSharp
         {}
 
         // Pausing not supported for DL to string
-        public string DownloadObjectAsString(string key)
+        public static string DownloadObjectAsString(string key)
         {
             using (var outStream = new MemoryStream())
             {
