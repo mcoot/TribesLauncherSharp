@@ -12,6 +12,116 @@ using System.Xml.Linq;
 
 namespace TribesLauncherSharp
 {
+
+    public class ProgressArgs
+    {
+        public long Amount { get; }
+        public long Total { get; }
+
+        public ProgressArgs(long amount, long total)
+        {
+            Amount = amount;
+            Total = total;
+        }
+
+        public double ProgressPercentage
+        {
+            get
+            {
+                return (Convert.ToDouble(Amount)) / (Convert.ToDouble(Total));
+            }
+        }
+    }
+
+    sealed class ResumableDownload
+    {
+        private string address;
+        private Stream outStream;
+        private int chunkSize;
+
+        private long bytesSoFar;
+        private long contentLength;
+
+        private bool isRunning = false;
+
+        public bool Completed { get { return bytesSoFar == contentLength; } }
+
+        public event EventHandler<ProgressArgs> DownloadProgressChanged;
+
+        public ResumableDownload(string address, Stream outStream, int chunkSize = 4096)
+        {
+            this.address = address;
+            this.outStream = outStream;
+            this.chunkSize = chunkSize;
+
+            this.isRunning = false;
+            this.bytesSoFar = 0;
+            this.contentLength = GetContentLength(this.address);
+        }
+
+        private long GetContentLength(string addr)
+        {
+            var req = WebRequest.CreateHttp(addr);
+            req.Proxy = GlobalProxySelection.GetEmptyWebProxy();
+            req.Method = HttpMethod.Head.Method;
+
+            using (var resp = req.GetResponse())
+            {
+                return resp.ContentLength;
+            }
+        }
+
+        // Task returns true if the download finished, false if it was paused
+        private async Task<bool> StartDownloadAt(long rangeStart)
+        {
+            var didFinish = false;
+
+            // Start downloading from our resume point (0 for the start)
+            var req = WebRequest.CreateHttp(address);
+            req.Proxy = GlobalProxySelection.GetEmptyWebProxy();
+            req.Method = HttpMethod.Get.Method;
+            req.AddRange(rangeStart);
+            
+            using (var resp = await req.GetResponseAsync())
+            {
+                using (var inStream = resp.GetResponseStream())
+                {
+                    // DL for as long as we don't pause
+                    while (isRunning)
+                    {
+                        var curChunk = new byte[chunkSize];
+                        var bytesRead = await inStream.ReadAsync(curChunk, 0, chunkSize);
+
+                        if (bytesRead == 0)
+                        {
+                            // Finished
+                            didFinish = true;
+                            break;
+                        }
+
+                        await outStream.WriteAsync(curChunk, 0, bytesRead);
+                        bytesSoFar += bytesRead;
+                        DownloadProgressChanged?.Invoke(this, new ProgressArgs(bytesSoFar, contentLength));
+                    }
+                    await outStream.FlushAsync();
+                }
+            }
+
+            return didFinish;
+        }
+
+        public Task<bool> StartOrResumeDownload()
+        {
+            isRunning = true;
+            return StartDownloadAt(bytesSoFar);
+        }
+
+        public void PauseDownload()
+        {
+            isRunning = false;
+        }
+    }
+
     sealed class RemoteObjectManager
     {
         private static RemoteObjectManager _instance;
@@ -25,30 +135,37 @@ namespace TribesLauncherSharp
             } 
         }
 
-        public event EventHandler<DownloadProgressChangedEventArgs> DownloadProgressChanged;
+        public event EventHandler<ProgressArgs> DownloadProgressChanged;
 
         private static readonly string baseUrl = "https://client.update.tamods.org";
 
-        private readonly WebClient webClient = new WebClient();
 
         public RemoteObjectManager()
-        {
-            webClient.DownloadProgressChanged += WebClient_DownloadProgressChanged;
-        }
+        {}
 
+        // Pausing not supported for DL to string
         public string DownloadObjectAsString(string key)
         {
-            return webClient.DownloadString($"{baseUrl}/{key}");
+            using (var outStream = new MemoryStream())
+            {
+                var dl = new ResumableDownload($"{baseUrl}/{key}", outStream);
+                // Download synchronously
+                Task.Run(() => dl.StartOrResumeDownload()).GetAwaiter().GetResult();
+                return Encoding.UTF8.GetString(outStream.GetBuffer(), 0, (int)outStream.Length);
+            }
         }
 
         public async Task DownloadObjectToFile(string key, string filePath)
         {
-            // Probably could put this elsewhere but good enough
-            webClient.Proxy = GlobalProxySelection.GetEmptyWebProxy();
-            await webClient.DownloadFileTaskAsync($"{baseUrl}/{key}", filePath);
+            using (var outStream = new FileStream(filePath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
+            {
+                var dl = new ResumableDownload($"{baseUrl}/{key}", outStream);
+                dl.DownloadProgressChanged += ResumableDownload_DownloadProgressChanged;
+                await dl.StartOrResumeDownload();
+            }
         }
 
-        private void WebClient_DownloadProgressChanged(object sender, DownloadProgressChangedEventArgs e)
+        private void ResumableDownload_DownloadProgressChanged(object sender, ProgressArgs e)
         {
             DownloadProgressChanged?.Invoke(sender, e);
         }
@@ -227,12 +344,12 @@ namespace TribesLauncherSharp
             var downloadedArchives = new List<string>();
             int completedPackages = 0;
             // Event handler for download progress including progress of each package
-            EventHandler<DownloadProgressChangedEventArgs> downloadHandler = (object sender, DownloadProgressChangedEventArgs e) =>
+            EventHandler<ProgressArgs> downloadHandler = (object sender, ProgressArgs e) =>
             {
                 double baseCompletion = ((double)completedPackages) / packageDownloadDetails.Count();
                 double nextBaseCompletion = ((double)completedPackages + 1) / packageDownloadDetails.Count();
 
-                double completion = baseCompletion + (((double)e.ProgressPercentage) / 100) * (nextBaseCompletion - baseCompletion);
+                double completion = baseCompletion + (e.ProgressPercentage / 100) * (nextBaseCompletion - baseCompletion);
                 packageDownloadProgressHandler?.Invoke(completion);
             };
 
