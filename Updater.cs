@@ -173,6 +173,16 @@ namespace TribesLauncherSharp
     
     class Updater
     {
+        public enum UpdatePhase
+        {
+            NotUpdating,
+            Preparing,
+            Downloading,
+            Extracting,
+            Copying,
+            Finalising
+        }
+
         private SemaphoreSlim updateSemaphore;
 
         public Config.DebugConfig Debug;
@@ -187,29 +197,23 @@ namespace TribesLauncherSharp
             Debug = debugConfig;
         }
 
+
         public event EventHandler OnUpdateComplete;
 
         public class OnProgressTickEventArgs : EventArgs
         {
+
+            public UpdatePhase Phase { get; set; }
             public double Proportion { get; set; }
 
-            public OnProgressTickEventArgs(double proportion)
+            public OnProgressTickEventArgs(UpdatePhase phase, double proportion)
             {
                 Proportion = proportion;
+                Phase = phase;
             }
         }
         public event EventHandler<OnProgressTickEventArgs> OnProgressTick;
-
-
-        public enum UpdatePhase
-        {
-            NotUpdating,
-            Preparing,
-            Downloading,
-            Extracting,
-            Copying,
-            Finalising
-        }
+        
         public class OnUpdatePhaseChangeEventArgs : EventArgs
         {
             public UpdatePhase Phase { get; set; }
@@ -258,7 +262,8 @@ namespace TribesLauncherSharp
         {
             try
             {
-                BroadcastUpdatePhase(UpdatePhase.Preparing);
+                var updatePhase = UpdatePhase.Preparing;
+                BroadcastUpdatePhase(updatePhase);
                 if (!tribesExePath.ToLower().EndsWith(".exe"))
                 {
                     throw new Exception($"Invalid tribes path {tribesExePath}");
@@ -277,37 +282,41 @@ namespace TribesLauncherSharp
 
                 double progressBarValue = 0;
 
-                BroadcastUpdatePhase(UpdatePhase.Downloading);
+                updatePhase = UpdatePhase.Downloading;
+                BroadcastUpdatePhase(updatePhase);
                 // Download compressed packages to temp folder
                 List<string> archives = await DownloadPackages(toInstall, ".", (percentage) =>
                 {
                     // Half the progress bar for download, then half for extract / copy
                     double pct = progressBarValue + 0.5 * percentage;
-                    OnProgressTick?.Invoke(this, new OnProgressTickEventArgs(pct));
+                    OnProgressTick?.Invoke(this, new OnProgressTickEventArgs(updatePhase, pct));
                 });
 
                 progressBarValue = 0.5;
 
-                BroadcastUpdatePhase(UpdatePhase.Extracting);
+                updatePhase = UpdatePhase.Extracting;
+                BroadcastUpdatePhase(updatePhase);
                 // Extract packages and delete the zips
                 await ExtractArchives(archives, (idx, totalZips) =>
                 {
                     // 25% of progress bar for extracts
                     double pct = progressBarValue + 0.25 * ((double)idx + 1) / totalZips;
-                    OnProgressTick?.Invoke(this, new OnProgressTickEventArgs(pct));
+                    OnProgressTick?.Invoke(this, new OnProgressTickEventArgs(updatePhase, pct));
                 });
 
                 progressBarValue = 0.75;
 
-                BroadcastUpdatePhase(UpdatePhase.Copying);
+                updatePhase = UpdatePhase.Copying;
+                BroadcastUpdatePhase(updatePhase);
                 // For each package we downloaded, copy its files into the local dir / config dir / Tribes dir
                 await CopyDownloadedPackages("./tmp", ".", tribesBasePath, (idx, totalPackages) =>
                 {
                     // 25% of progress bar for package copy
                     double pct = progressBarValue + 0.25 * ((double)idx + 1) / totalPackages;
-                    OnProgressTick?.Invoke(this, new OnProgressTickEventArgs(pct));
+                    OnProgressTick?.Invoke(this, new OnProgressTickEventArgs(updatePhase, pct));
                 });
-                BroadcastUpdatePhase(UpdatePhase.Finalising);
+                updatePhase = UpdatePhase.Finalising;
+                BroadcastUpdatePhase(updatePhase);
 
                 // Save the new installed package manifest
                 UpdateInstalledPackageState(toInstall);
@@ -315,7 +324,8 @@ namespace TribesLauncherSharp
                 // Delete temp directory
                 Directory.Delete($"./tmp", true);
 
-                BroadcastUpdatePhase(UpdatePhase.NotUpdating);
+                updatePhase = UpdatePhase.NotUpdating;
+                BroadcastUpdatePhase(updatePhase);
                 // Raise finished event
                 OnUpdateComplete?.Invoke(this, new EventArgs());
             } catch (Exception e)

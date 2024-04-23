@@ -416,10 +416,17 @@ namespace TribesLauncherSharp
 
         private void OnUpdateProgressTick(object sender, Updater.OnProgressTickEventArgs e)
         {
+            if (e.Phase == Updater.UpdatePhase.NotUpdating)
+            {
+                return;
+            }
+
             if (Math.Abs(UpdateProgressBar.Value - 100 * e.Proportion) > 1)
             {
                 UpdateProgressBar.Value = 100 * e.Proportion;
             }
+            var percentage = 100 * e.Proportion; ;
+            UpdatePhaseLabel.Content = $"{e.Phase}... ({percentage:f1}%)";
         }
 
         private void OnUpdatePhaseChange(object sender, Updater.OnUpdatePhaseChangeEventArgs e)
@@ -429,20 +436,8 @@ namespace TribesLauncherSharp
                 case Updater.UpdatePhase.NotUpdating:
                     UpdatePhaseLabel.Content = "";
                     break;
-                case Updater.UpdatePhase.Preparing:
-                    UpdatePhaseLabel.Content = "Preparing...";
-                    break;
-                case Updater.UpdatePhase.Downloading:
-                    UpdatePhaseLabel.Content = "Downloading...";
-                    break;
-                case Updater.UpdatePhase.Extracting:
-                    UpdatePhaseLabel.Content = "Extracting...";
-                    break;
-                case Updater.UpdatePhase.Copying:
-                    UpdatePhaseLabel.Content = "Copying...";
-                    break;
-                case Updater.UpdatePhase.Finalising:
-                    UpdatePhaseLabel.Content = "Finalising...";
+                default:
+                    UpdatePhaseLabel.Content = $"{e.Phase}...";
                     break;
             }
         }
