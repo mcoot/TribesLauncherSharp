@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -15,6 +16,7 @@ namespace TribesLauncherSharp
 
     public class ProgressArgs
     {
+        
         public long Amount { get; }
         public long Total { get; }
 
@@ -28,35 +30,48 @@ namespace TribesLauncherSharp
         {
             get
             {
-                return (Convert.ToDouble(Amount)) / (Convert.ToDouble(Total));
+                return Convert.ToDouble(Amount) / Convert.ToDouble(Total);
             }
+        }
+    }
+
+    public class PerDownloadProgressArgs : ProgressArgs
+    {
+        public Guid DownloadId { get; }
+
+        public PerDownloadProgressArgs(Guid downloadId, long amount, long total) : base(amount, total)
+        {
+            DownloadId = downloadId;
         }
     }
 
     sealed class ResumableDownload
     {
+        public Guid DownloadId { get; }
         private string address;
-        private Stream outStream;
         private int chunkSize;
 
-        private long bytesSoFar;
-        private long contentLength;
+        public long BytesSoFar { get; private set; }
+        public long ContentLength { get; private set; }
 
-        private bool isRunning = false;
+        public bool Completed { get; private set; }
 
-        public bool Completed { get { return bytesSoFar == contentLength; } }
+        public bool IsRunning { get; private set; }
 
-        public event EventHandler<ProgressArgs> DownloadProgressChanged;
 
-        public ResumableDownload(string address, Stream outStream, int chunkSize = 4096)
+        public event EventHandler<PerDownloadProgressArgs> DownloadProgressChanged;
+        public event EventHandler<PerDownloadProgressArgs> DownloadCompleted;
+
+        public ResumableDownload(Guid downloadId, string address, int chunkSize = 4096)
         {
+            this.DownloadId = downloadId;
             this.address = address;
-            this.outStream = outStream;
             this.chunkSize = chunkSize;
 
-            this.isRunning = false;
-            this.bytesSoFar = 0;
-            this.contentLength = GetContentLength(this.address);
+            this.IsRunning = false;
+            this.Completed = false;
+            this.BytesSoFar = 0;
+            this.ContentLength = GetContentLength(this.address);
         }
 
         private long GetContentLength(string addr)
@@ -72,9 +87,18 @@ namespace TribesLauncherSharp
         }
 
         // Task returns true if the download finished, false if it was paused
-        private async Task<bool> StartDownloadAt(long rangeStart)
+        private async Task<bool> StartDownloadAt(Stream outStream, long rangeStart)
         {
-            var didFinish = false;
+            if (Completed)
+            {
+                throw new InvalidOperationException("cannot start a completed download");
+            }
+            if (IsRunning)
+            {
+                throw new InvalidOperationException("cannot start a download already in progress");
+            }
+
+            IsRunning = true;
 
             // Start downloading from our resume point (0 for the start)
             var req = WebRequest.CreateHttp(address);
@@ -87,7 +111,7 @@ namespace TribesLauncherSharp
                 using (var inStream = resp.GetResponseStream())
                 {
                     // DL for as long as we don't pause
-                    while (isRunning)
+                    while (IsRunning)
                     {
                         var curChunk = new byte[chunkSize];
                         var bytesRead = await inStream.ReadAsync(curChunk, 0, chunkSize);
@@ -95,35 +119,60 @@ namespace TribesLauncherSharp
                         if (bytesRead == 0)
                         {
                             // Finished
-                            didFinish = true;
+                            Completed = true;
+                            DownloadCompleted?.Invoke(this, new PerDownloadProgressArgs(DownloadId, BytesSoFar, ContentLength));
                             break;
                         }
 
                         await outStream.WriteAsync(curChunk, 0, bytesRead);
-                        bytesSoFar += bytesRead;
-                        DownloadProgressChanged?.Invoke(this, new ProgressArgs(bytesSoFar, contentLength));
+                        BytesSoFar += bytesRead;
+                        DownloadProgressChanged?.Invoke(this, new PerDownloadProgressArgs(DownloadId, BytesSoFar, ContentLength));
                     }
                     await outStream.FlushAsync();
                 }
             }
 
-            return didFinish;
+            // Return whether we finished or got paused
+            return Completed;
         }
 
-        public Task<bool> StartOrResumeDownload()
+        public Task<bool> StartOrResumeDownload(Stream outStream)
         {
-            isRunning = true;
-            return StartDownloadAt(bytesSoFar);
+            
+            return StartDownloadAt(outStream, BytesSoFar);
         }
 
         public void PauseDownload()
         {
-            isRunning = false;
+            IsRunning = false;
         }
     }
 
     sealed class RemoteObjectManager
     {
+        public class DownloadFailureArgs
+        {
+            Exception e;
+
+            public DownloadFailureArgs(Exception e)
+            {
+                this.e = e;
+            }
+        }
+
+        private class DownloadDetails {
+            public string Url { get; }
+            public string FilePath { get; }
+            public ResumableDownload Download { get; }
+
+            public DownloadDetails(string url, string filePath, ResumableDownload download)
+            {
+                Url = url;
+                FilePath = filePath;
+                Download = download;
+            }
+        }
+
         private static RemoteObjectManager _instance;
         public static RemoteObjectManager Instance { get
             {
@@ -132,42 +181,201 @@ namespace TribesLauncherSharp
                     _instance = new RemoteObjectManager();
                 }
                 return _instance;
-            } 
+            }
         }
 
-        public event EventHandler<ProgressArgs> DownloadProgressChanged;
+        public event EventHandler<ProgressArgs> DownloadQueueProgressChanged;
+        public event EventHandler<ProgressArgs> DownloadQueueCompleted;
+        public event EventHandler<DownloadFailureArgs> DownloadFailure;
 
         private static readonly string baseUrl = "https://client.update.tamods.org";
 
+        private Mutex downloadStateMutex;
+        private Queue<DownloadDetails> queuedDownloads;
+        private List<DownloadDetails> inProgressDownloads;
+        private List<DownloadDetails> completedDownloads;
 
-        public RemoteObjectManager()
-        {}
+        public long QueueBytesCompleted
+        { 
+            get
+            {
+                long alreadyCompletedBytes = completedDownloads.Select(dl => dl.Download.ContentLength).Sum();
+                long inProgressBytesCompleted = inProgressDownloads.Select(inProgressDownloads => inProgressDownloads.Download.BytesSoFar).Sum();
+                return alreadyCompletedBytes + inProgressBytesCompleted;
+            }
+        }
+
+        public long QueueBytesTotal
+        {
+            get
+            {
+                long completedBytesTotal = completedDownloads.Select(dl => dl.Download.ContentLength).Sum();
+                long inProgressBytesTotal = inProgressDownloads.Select(inProgressDownloads => inProgressDownloads.Download.ContentLength).Sum();
+                long queuedBytesTotal = queuedDownloads.Select(queuedDownloads => queuedDownloads.Download.ContentLength).Sum();
+                return completedBytesTotal + inProgressBytesTotal + queuedBytesTotal;
+            }
+        }
+
+        private int maxDownloadConcurrency;
+        private bool isRunning;
+
+        public RemoteObjectManager(int maxDownloadConcurrency = 3)
+        {
+            queuedDownloads = new Queue<DownloadDetails>();
+            inProgressDownloads = new List<DownloadDetails>();
+            isRunning = false;
+            this.maxDownloadConcurrency = maxDownloadConcurrency;
+            downloadStateMutex = new Mutex();
+        }
 
         // Pausing not supported for DL to string
         public static string DownloadObjectAsString(string key)
         {
             using (var outStream = new MemoryStream())
             {
-                var dl = new ResumableDownload($"{baseUrl}/{key}", outStream);
+                var dl = new ResumableDownload(Guid.NewGuid(), $"{baseUrl}/{key}");
                 // Download synchronously
-                Task.Run(() => dl.StartOrResumeDownload()).GetAwaiter().GetResult();
+                Task.Run(() => dl.StartOrResumeDownload(outStream)).GetAwaiter().GetResult();
                 return Encoding.UTF8.GetString(outStream.GetBuffer(), 0, (int)outStream.Length);
             }
         }
 
-        public async Task DownloadObjectToFile(string key, string filePath)
+        private void StartOrResumeDownload(DownloadDetails dl)
         {
-            using (var outStream = new FileStream(filePath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
+            using (var outStream = new FileStream(dl.FilePath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
             {
-                var dl = new ResumableDownload($"{baseUrl}/{key}", outStream);
-                dl.DownloadProgressChanged += ResumableDownload_DownloadProgressChanged;
-                await dl.StartOrResumeDownload();
+                dl.Download.StartOrResumeDownload(outStream).FireAndForget((e) => { DownloadFailure?.Invoke(this, new DownloadFailureArgs(e)); });
             }
         }
 
+        private void ProcessQueues()
+        {
+            // Finalise any completed downloads
+            completedDownloads.AddRange(inProgressDownloads.Where((dl) => dl.Download.Completed));
+            inProgressDownloads.RemoveAll((dl) => dl.Download.Completed);
+
+            // Start new downloads up to concurrency
+            while (inProgressDownloads.Count < maxDownloadConcurrency && queuedDownloads.Count > 0)
+            {
+                var dl = queuedDownloads.Dequeue();
+                inProgressDownloads.Add(dl);
+            }
+            // Actually kick the downloads off if we're unpaused
+            if (isRunning)
+            {
+                foreach (var dl in inProgressDownloads)
+                {
+                    if (!dl.Download.IsRunning)
+                    {
+                        StartOrResumeDownload(dl);
+                    }
+                }
+            }
+        }
+
+        public void ResetQueues()
+        {
+            queuedDownloads.Clear();
+            inProgressDownloads.Clear();
+            completedDownloads.Clear();
+        }
+
+        public void AddToDownloadQueue(string key, string filePath)
+        {
+            var downloadId = Guid.NewGuid();
+            var url = $"{baseUrl}/{key}";
+            var dl = new ResumableDownload(downloadId, url);
+            queuedDownloads.Enqueue(new DownloadDetails(url, filePath, dl));
+            dl.DownloadProgressChanged += ResumableDownload_DownloadProgressChanged;
+            dl.DownloadCompleted += ResumableDownload_DownloadCompleted;
+        }
+
+        public void StartOrResumeDownloads()
+        {
+            if (!downloadStateMutex.WaitOne(5000))
+            {
+                throw new Exception("failed to get download state mutex");
+            }
+
+            try
+            {
+                if (isRunning)
+                {
+                    throw new InvalidOperationException("cannot resume: already downloading");
+                }
+                isRunning = true;
+                ProcessQueues();
+            }
+            catch (Exception e)
+            {
+                throw e;
+            }
+            finally
+            {
+                downloadStateMutex.ReleaseMutex();
+            }
+        }
+
+        public void PauseDownloads()
+        {
+            if (!downloadStateMutex.WaitOne(5000))
+            {
+                throw new Exception("failed to get download state mutex");
+            }
+
+            try
+            {
+                if (!isRunning)
+                {
+                    throw new InvalidOperationException("cannot pause: not currently downloading");
+                }
+                isRunning = false;
+                foreach (var dl in inProgressDownloads)
+                {
+                    dl.Download.PauseDownload();
+                }
+            }
+            catch (Exception e)
+            {
+                throw e;
+            }
+            finally
+            {
+                downloadStateMutex.ReleaseMutex();
+            }
+        }
+        
+
         private void ResumableDownload_DownloadProgressChanged(object sender, ProgressArgs e)
         {
-            DownloadProgressChanged?.Invoke(sender, e);
+            DownloadQueueProgressChanged?.Invoke(sender, new ProgressArgs(QueueBytesCompleted, QueueBytesTotal));
+        }
+
+        private void ResumableDownload_DownloadCompleted(object sender, ProgressArgs e)
+        {
+            if (!downloadStateMutex.WaitOne(5000))
+            {
+                throw new Exception("failed to get download state mutex");
+            }
+
+            try
+            {
+                ProcessQueues();
+            }
+            catch (Exception err)
+            {
+                throw err;
+            }
+            finally
+            {
+                downloadStateMutex.ReleaseMutex();
+            }
+
+            // Check if we are totally completed and fire event handler
+            if (queuedDownloads.Count == 0 && inProgressDownloads.Count == 0)
+            {
+                DownloadQueueCompleted?.Invoke(this, new ProgressArgs(QueueBytesCompleted, QueueBytesTotal));
+            }
         }
     }
     
@@ -178,6 +386,7 @@ namespace TribesLauncherSharp
             NotUpdating,
             Preparing,
             Downloading,
+            PausedDownloading,
             Extracting,
             Copying,
             Finalising
@@ -369,7 +578,7 @@ namespace TribesLauncherSharp
 
             foreach (var p in packageDownloadDetails)
             {
-                await RemoteObjectManager.Instance.DownloadObjectToFile(p.ObjectKey, p.DownloadLocation);
+                await RemoteObjectManager.Instance.StartDownloadingObjectToFile(p.ObjectKey, p.DownloadLocation);
                 downloadedArchives.Add(p.DownloadLocation);
                 completedPackages++;
             }
